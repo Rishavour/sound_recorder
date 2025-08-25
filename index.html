@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>dB Based Sound Recorder</title>
+  <style>
+    body {
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      text-align: center;
+      padding: 15px;
+      background: #0d0d0d;
+      color: #e0e0e0;
+    }
+
+    h2 { color: #00ffc3; margin-bottom: 10px; }
+
+    #meter {
+      width: 100%;
+      height: 8px;
+      background: #222;
+      margin: 10px 0;
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    #level {
+      height: 100%;
+      background: linear-gradient(90deg, #00ffc3, #00aaff);
+      width: 0%;
+      transition: width 0.1s linear;
+    }
+
+    #countdown { font-size: 1em; color: #ff4c4c; margin: 5px; }
+
+    .center-area {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      margin: 20px 0;
+    }
+
+    #oscilloscope { width: 90%; max-width: 400px; height: 120px; background: #111; border-radius: 8px; }
+    #timerCircle { margin-top: 20px; display: block; width: 160px; height: 160px; }
+
+    button {
+      background: #111;
+      border: 2px solid #00ffc3;
+      color: #00ffc3;
+      padding: 8px 16px;
+      border-radius: 25px;
+      font-size: 0.9em;
+      margin: 8px;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    button:hover { background: #00ffc3; color: #111; }
+
+    .glow {
+      animation: glowPulse 1.2s infinite;
+    }
+    @keyframes glowPulse {
+      0% { box-shadow: 0 0 5px #00ffc3; }
+      50% { box-shadow: 0 0 20px #00ffc3; }
+      100% { box-shadow: 0 0 5px #00ffc3; }
+    }
+
+    input {
+      background: #111;
+      color: #00ffc3;
+      border: 1px solid #00ffc3;
+      border-radius: 5px;
+      padding: 4px;
+      width: 70px;
+      text-align: center;
+    }
+
+    label { display: block; margin: 6px 0; font-size: 0.9em; }
+  </style>
+</head>
+<body>
+  <h2>Decibel Based Sound Recorder</h2>
+  <p>Current dB Level: <span id="dbValue">0</span> dB</p>
+  <div id="meter"><div id="level"></div></div>
+
+  <label>Threshold (dB): <input type="number" id="threshold" value="-30"></label>
+  <label>Silence Timeout (s): <input type="number" id="silenceTime" value="5"></label>
+  <label>Recording Duration (s): <input type="number" id="duration" value="30"></label>
+  <label>Above-Threshold Reset Time (ms): <input type="number" id="resetTime" value="500"></label>
+
+  <button id="startBtn">Start Recording</button>
+  <button id="finishBtn" style="display:none;">Finish Recording</button>
+  <button id="saveBtn" style="display:none;">Save Recording</button>
+
+  <p id="countdown"></p>
+
+  <div class="center-area">
+    <canvas id="oscilloscope"></canvas>
+    <canvas id="timerCircle" width="160" height="160"></canvas>
+  </div>
+
+  <audio id="playback" controls style="display:none;"></audio>
+
+  <script>
+    let mediaRecorder, audioChunks = [];
+    let silenceTimer, countdownTimer, preSilenceTimer;
+    let isRecording = false;
+    let countdownElement = document.getElementById("countdown");
+    let audioContext, analyser, source;
+    let silenceCheckEnabled = true;
+    let recordingTimer;
+    let bufferLength, dataArray;
+
+    // Track continuous above-threshold sound duration
+    let aboveThresholdStart = null;
+
+    const canvas = document.getElementById("oscilloscope");
+    const ctx = canvas.getContext("2d");
+
+    const circleCanvas = document.getElementById("timerCircle");
+    const circleCtx = circleCanvas.getContext("2d");
+
+    // update loop (instead of ScriptProcessor)
+    function update() {
+      if (!analyser) return;
+      analyser.getByteTimeDomainData(dataArray);
+
+      // Compute RMS and dB
+      let sum = 0;
+      for (let i = 0; i < dataArray.length; i++) {
+        let v = (dataArray[i] - 128) / 128;
+        sum += v * v;
+      }
+      let rms = Math.sqrt(sum / dataArray.length);
+      let db = 20 * Math.log10(rms);
+      if (db < -100) db = -100;
+
+      document.getElementById("dbValue").innerText = db.toFixed(1);
+      document.getElementById("level").style.width = Math.min(100, db + 100) + "%";
+
+      // Silence detection
+      let threshold = parseFloat(document.getElementById("threshold").value);
+      let resetTime = parseInt(document.getElementById("resetTime").value);
+      let now = Date.now();
+
+      if (silenceCheckEnabled) {
+        if (db < threshold) {
+          aboveThresholdStart = null;
+          if (!preSilenceTimer && !silenceTimer) {
+            preSilenceTimer = setTimeout(() => {
+              let silenceDuration = parseInt(document.getElementById("silenceTime").value);
+              startSilenceCountdown(silenceDuration);
+              preSilenceTimer = null;
+            }, 6000);
+          }
+        } else {
+          if (!aboveThresholdStart) aboveThresholdStart = now;
+          if (now - aboveThresholdStart >= resetTime) {
+            resetSilenceCountdown();
+          }
+        }
+      }
+
+      // Draw oscilloscope
+      ctx.fillStyle = "#0d0d0d";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.strokeStyle = "#00ffc3";
+      ctx.beginPath();
+      let sliceWidth = canvas.width * 1.0 / bufferLength;
+      let x = 0;
+      for (let i = 0; i < bufferLength; i++) {
+        let v = dataArray[i] / 128.0;
+        let y = v * canvas.height / 2;
+        i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+        x += sliceWidth;
+      }
+      ctx.stroke();
+
+      requestAnimationFrame(update);
+    }
+
+    document.getElementById("startBtn").onclick = async () => {
+      if (isRecording) return;
+      isRecording = true;
+      silenceCheckEnabled = true;
+      audioChunks = [];
+      document.getElementById("saveBtn").style.display = "none";
+      document.getElementById("finishBtn").style.display = "none";
+      document.getElementById("playback").style.display = "none";
+      document.getElementById("playback").src = "";
+      countdownElement.textContent = "";
+      document.getElementById("startBtn").innerText = "Recording...";
+
+      let stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+      let mimeType = "audio/webm";
+      if (!MediaRecorder.isTypeSupported(mimeType)) {
+        mimeType = "audio/mp4";
+      }
+      mediaRecorder = new MediaRecorder(stream, { mimeType });
+      mediaRecorder.ondataavailable = e => audioChunks.push(e.data);
+      mediaRecorder.start();
+
+      audioContext = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioContext.state === "suspended") {
+        await audioContext.resume();
+      }
+
+      source = audioContext.createMediaStreamSource(stream);
+      analyser = audioContext.createAnalyser();
+      analyser.fftSize = 2048;
+      bufferLength = analyser.fftSize;
+      dataArray = new Uint8Array(bufferLength);
+      source.connect(analyser);
+
+      requestAnimationFrame(update);
+
+      // Timer circle
+      let durationSec = parseInt(document.getElementById("duration").value);
+      let startTime = Date.now();
+      recordingTimer = setInterval(() => {
+        let elapsed = (Date.now() - startTime) / 1000;
+        let remaining = durationSec - elapsed;
+
+        circleCtx.clearRect(0, 0, circleCanvas.width, circleCanvas.height);
+        let radius = circleCanvas.width / 2 - 10;
+        let centerX = circleCanvas.width / 2;
+        let centerY = circleCanvas.height / 2;
+
+        circleCtx.beginPath();
+        circleCtx.arc(centerX, centerY, radius, 0, 2 * Math.PI);
+        circleCtx.strokeStyle = "#222";
+        circleCtx.lineWidth = 12;
+        circleCtx.stroke();
+
+        let endAngle = -Math.PI / 2 + (2 * Math.PI) * (elapsed / durationSec);
+        circleCtx.beginPath();
+        circleCtx.arc(centerX, centerY, radius, -Math.PI / 2, endAngle);
+        circleCtx.strokeStyle = remaining > 0 ? "#00aaff" : "#00ff88";
+        circleCtx.lineWidth = 12;
+        circleCtx.stroke();
+
+        circleCtx.fillStyle = remaining > 0 ? "#e0e0e0" : "#00ff88";
+        circleCtx.font = "18px Arial";
+        circleCtx.textAlign = "center";
+        circleCtx.textBaseline = "middle";
+        circleCtx.fillText(Math.max(0, Math.ceil(remaining)) + "s", centerX, centerY);
+
+        if (remaining <= 0) {
+          silenceCheckEnabled = false;
+          document.getElementById("finishBtn").style.display = "inline";
+          document.getElementById("finishBtn").classList.add("glow");
+        }
+      }, 100);
+    };
+
+    document.getElementById("finishBtn").onclick = () => {
+      if (mediaRecorder && mediaRecorder.state !== "inactive") {
+        mediaRecorder.stop();
+      }
+      clearInterval(recordingTimer);
+      document.getElementById("startBtn").innerText = "Start Recording";
+      document.getElementById("finishBtn").style.display = "none";
+      document.getElementById("finishBtn").classList.remove("glow");
+
+      mediaRecorder.onstop = () => {
+        if (audioChunks.length > 0) {
+          let blob = new Blob(audioChunks, { type: mediaRecorder.mimeType });
+          let url = URL.createObjectURL(blob);
+          document.getElementById("playback").src = url;
+          document.getElementById("playback").style.display = "block";
+          document.getElementById("saveBtn").style.display = "inline";
+          document.getElementById("saveBtn").onclick = () => {
+            let a = document.createElement('a');
+            a.href = url;
+            a.download = 'recording.' + (mediaRecorder.mimeType.includes("mp4") ? "mp4" : "webm");
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+          };
+        }
+      };
+
+      isRecording = false;
+    };
+
+    function startSilenceCountdown(seconds) {
+      let counter = seconds;
+      countdownElement.textContent = "Silence! " + counter + "s before deletion...";
+      countdownTimer = setInterval(() => {
+        counter--;
+        countdownElement.textContent = "Silence! " + counter + "s before deletion...";
+        if (counter <= 0 && silenceCheckEnabled) {
+          stopAndDelete();
+        }
+      }, 1000);
+      silenceTimer = true;
+    }
+
+    function resetSilenceCountdown() {
+      if (countdownTimer) clearInterval(countdownTimer);
+      if (preSilenceTimer) clearTimeout(preSilenceTimer);
+      countdownTimer = null;
+      preSilenceTimer = null;
+      silenceTimer = false;
+      countdownElement.textContent = "";
+      aboveThresholdStart = null;
+    }
+
+    function stopAndDelete() {
+      if (mediaRecorder && mediaRecorder.state !== "inactive") {
+        mediaRecorder.stop();
+      }
+      audioChunks = [];
+      resetSilenceCountdown();
+      isRecording = false;
+      document.getElementById("startBtn").innerText = "Start Recording";
+      clearInterval(recordingTimer);
+      document.getElementById("playback").style.display = "none";
+      document.getElementById("playback").src = "";
+      document.getElementById("finishBtn").style.display = "none";
+      alert("Recording deleted due to silence");
+    }
+  </script>
+</body>
+</html>
