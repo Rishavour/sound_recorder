@@ -71,6 +71,7 @@
       border: 1px solid #00ffc3;
       border-radius: 5px;
       padding: 4px;
+      margin: 3px 0;
       text-align: center;
     }
 
@@ -87,11 +88,11 @@
   <label>Recording Duration (s): <input type="number" id="duration" value="30"></label>
   <label>Above-Threshold Reset Time (ms): <input type="number" id="resetTime" value="500"></label>
 
-  <label>Recording Format: 
-    <select id="format">
-      <option value="aac">AAC (.m4a)</option>
-      <option value="webm" selected>WebM (.webm)</option>
-      <option value="wav">WAV (.wav)</option>
+  <label>Recording Format:
+    <select id="formatSelect">
+      <option value="audio/mp4">AAC (.m4a)</option>
+      <option value="audio/webm">WebM (.webm)</option>
+      <option value="audio/wav">WAV (.wav)</option>
     </select>
   </label>
 
@@ -116,7 +117,6 @@
     let audioContext, analyser, source, processor;
     let silenceCheckEnabled = true;
     let recordingTimer;
-    let selectedFormat = "webm";
 
     // Track continuous above-threshold sound duration
     let aboveThresholdStart = null;
@@ -139,32 +139,25 @@
       countdownElement.textContent = "";
       document.getElementById("startBtn").innerText = "Recording...";
 
-      selectedFormat = document.getElementById("format").value;
+      // 🎤 Force high quality mic constraints
+      let stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+          sampleRate: 48000
+        }
+      });
 
-      let stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-
-      // Pick MIME type based on selection
-      let options = {};
-      if (selectedFormat === "aac") {
-        options.mimeType = "audio/mp4;codecs=aac";
-      } else if (selectedFormat === "webm") {
-        options.mimeType = "audio/webm;codecs=opus";
-      } else if (selectedFormat === "wav") {
-        options.mimeType = "audio/webm;codecs=pcm"; // will save as .wav blob
-      }
-
-      try {
-        mediaRecorder = new MediaRecorder(stream, options);
-      } catch (e) {
-        alert("Format not supported by this browser. Falling back to default.");
-        mediaRecorder = new MediaRecorder(stream);
-      }
+      let format = document.getElementById("formatSelect").value;
+      mediaRecorder = new MediaRecorder(stream, { mimeType: format });
 
       mediaRecorder.ondataavailable = e => audioChunks.push(e.data);
       mediaRecorder.start();
 
       // Setup audio analyser
-      audioContext = new AudioContext();
+      audioContext = new (window.AudioContext || window.webkitAudioContext)();
       source = audioContext.createMediaStreamSource(stream);
       analyser = audioContext.createAnalyser();
       analyser.fftSize = 2048;
@@ -279,28 +272,19 @@
 
       mediaRecorder.onstop = () => {
         if (audioChunks.length > 0) {
-          let blob, downloadName;
+          let format = document.getElementById("formatSelect").value;
+          let ext = format === "audio/mp4" ? "m4a" :
+                    format === "audio/webm" ? "webm" : "wav";
 
-          if (selectedFormat === "aac") {
-            blob = new Blob(audioChunks, { type: "audio/mp4" });
-            downloadName = "recording.m4a";
-          } else if (selectedFormat === "wav") {
-            blob = new Blob(audioChunks, { type: "audio/wav" });
-            downloadName = "recording.wav";
-          } else {
-            blob = new Blob(audioChunks, { type: "audio/webm" });
-            downloadName = "recording.webm";
-          }
-
+          let blob = new Blob(audioChunks, { type: format });
           let url = URL.createObjectURL(blob);
           document.getElementById("playback").src = url;
           document.getElementById("playback").style.display = "block";
           document.getElementById("saveBtn").style.display = "inline";
-
           document.getElementById("saveBtn").onclick = () => {
-            let a = document.createElement("a");
+            let a = document.createElement('a');
             a.href = url;
-            a.download = downloadName;
+            a.download = 'recording.' + ext;
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);
